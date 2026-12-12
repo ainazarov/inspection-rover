@@ -26,6 +26,11 @@ install(
   DESTINATION share/${PROJECT_NAME}
 )
 
+install(PROGRAMS scripts/inspect_arm scripts/inspection_pass scripts/inspection_trajectory_server
+  DESTINATION lib/${PROJECT_NAME})
+install(FILES scripts/inspection_arm.py DESTINATION lib/${PROJECT_NAME})
+install(FILES scripts/inspection_model.py DESTINATION share/${PROJECT_NAME}/scripts)
+
 if(BUILD_TESTING)
   find_package(ament_lint_auto REQUIRED)
   # the following line skips the linter which checks for copyrights

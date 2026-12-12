@@ -1,0 +1,5 @@
+*.sh text eol=lf
+src/basic_robot/scripts/* text eol=lf
+*.pdf binary
+*.mp4 binary
+*.png binary

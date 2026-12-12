@@ -1,0 +1,54 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz_default_plugins/Grid
+      Name: Floor
+      Enabled: true
+      Cell Size: 0.2
+      Plane Cell Count: 26
+      Color: 87; 106; 122
+      Alpha: 0.6
+      Line Style:
+        Value: Lines
+    - Class: rviz_default_plugins/RobotModel
+      Name: Inspection rover
+      Enabled: true
+      Visual Enabled: true
+      Collision Enabled: false
+      Description Source: Topic
+      Description Topic:
+        Value: /robot_description
+        Depth: 1
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
+    - Class: rviz_default_plugins/TF
+      Name: Coordinate frames
+      Enabled: true
+      Show Axes: true
+      Show Arrows: false
+      Show Names: false
+      Marker Scale: 0.08
+  Global Options:
+    Fixed Frame: odom
+    Background Color: 34; 43; 52
+    Frame Rate: 25
+  Tools:
+    - Class: rviz_default_plugins/Interact
+    - Class: rviz_default_plugins/MoveCamera
+  Views:
+    Current:
+      Class: rviz_default_plugins/Orbit
+      Target Frame: base_link
+      Distance: 1.65
+      Pitch: 0.39
+      Yaw: 4.25
+      Focal Point:
+        X: 0
+        Y: 0
+        Z: 0.16
+Window Geometry:
+  Width: 900
+  Height: 680

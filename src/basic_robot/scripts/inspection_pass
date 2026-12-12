@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""Drive up to the inspection panel through MAVProxy while deploying the ROS arm."""
+
+import argparse
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+import rclpy
+from nav_msgs.msg import Odometry
+from rclpy.qos import qos_profile_sensor_data
+from rclpy.utilities import remove_ros_args
+
+from inspection_arm import InspectionArm
+
+
+class MAVProxyConsole:
+    """Only type commands while MAVProxy owns the foreground terminal."""
+
+    def __init__(self, pane):
+        self.pane = pane
+        self.tty = self.tmux("display-message", "-t", pane, "-p", "#{pane_tty}").strip()
+
+    def tmux(self, *args):
+        return subprocess.check_output(["tmux", *args], text=True, timeout=3)
+
+    def verify_console(self):
+        # /proc stat reports the controlling terminal's foreground group
+        # even from a second shell that does not own the pane's terminal.
+        pane_pid = self.tmux("display-message", "-t", self.pane, "-p", "#{pane_pid}").strip()
+        fields = Path(f"/proc/{pane_pid}/stat").read_text().rsplit(")", 1)[1].split()
+        foreground_group = int(fields[5])
+        for proc in Path("/proc").glob("[0-9]*"):
+            try:
+                if os.getpgid(int(proc.name)) != foreground_group:
+                    continue
+                args = (proc / "cmdline").read_bytes().split(b"\0")
+                executable_names = {Path(os.fsdecode(arg)).name for arg in args[:3]}
+                if ({"mavproxy.py", "mavproxy", "MAVProxy.mavproxy"} & executable_names
+                        and os.path.samefile(proc / "fd/0", self.tty)):
+                    return
+            except (OSError, ValueError):
+                continue
+        raise RuntimeError(f"MAVProxy is not the active program in {self.pane}.")
+
+    def send(self, command):
+        self.verify_console()
+        self.tmux("send-keys", "-t", self.pane, "-l", command)
+        self.tmux("send-keys", "-t", self.pane, "Enter")
+
+    def neutral(self):
+        self.send("rc 3 1500")
+        self.send("rc 1 1500")
+
+    def arm(self):
+        self.neutral()
+        self.send("mode MANUAL")
+        deadline = time.monotonic() + 45
+        while time.monotonic() < deadline:
+            self.send("arm throttle")
+            time.sleep(1.0)
+            self.send("status HEARTBEAT")
+            time.sleep(0.35)
+            screen = self.tmux("capture-pane", "-J", "-p", "-t", self.pane, "-S", "-40")
+            messages = re.findall(r"HEARTBEAT\s*\{([^}]*)\}", screen)
+            if messages:
+                fields = dict(re.findall(r"(\w+)\s*:\s*(\d+)", messages[-1]))
+                if (fields.get("type") == "10" and fields.get("custom_mode") == "0"
+                        and int(fields.get("base_mode", "0")) & 128):
+                    return
+            time.sleep(1)
+        raise RuntimeError("MAVProxy did not report an armed rover in MANUAL. Check its pre-arm messages.")
+
+
+class InspectionPass(InspectionArm):
+    def __init__(self, console):
+        super().__init__()
+        self.console = console
+        self.odom = None
+        self.odom_time = 0
+        self.create_subscription(Odometry, "/inspection/odom", self.on_odom, qos_profile_sensor_data)
+        self.last_rc = {}
+        self.next_rc = 0.0
+
+    def on_odom(self, odom):
+        self.odom = odom
+        self.odom_time = time.monotonic()
+
+    def station(self):
+        if self.odom is None or time.monotonic() - self.odom_time > 3:
+            raise RuntimeError("Gazebo odometry is missing or stale.")
+        pose = self.odom.pose.pose
+        q = pose.orientation
+        roll = math.atan2(2 * (q.w*q.x + q.y*q.z), 1 - 2 * (q.x*q.x + q.y*q.y))
+        pitch = math.asin(max(-1, min(1, 2 * (q.w*q.y - q.z*q.x))))
+        yaw = math.atan2(2 * (q.w*q.z + q.x*q.y), 1 - 2 * (q.y*q.y + q.z*q.z))
+        if max(abs(roll), abs(pitch)) > 0.35 or abs(yaw) > 0.60 or abs(pose.position.y) > 0.14:
+            raise RuntimeError("Rover left the marked inspection lane or exceeded its tilt limit.")
+        return pose.position.x, pose.position.y, yaw
+
+    def rc(self, channel, value):
+        if self.last_rc.get(channel) != value:
+            self.console.send(f"rc {channel} {value}")
+            self.last_rc[channel] = value
+
+    def drive(self, goal, deploy=False):
+        start, _, _ = self.station()
+        direction = 1 if goal > start else -1
+        self.get_logger().info(f"Driving from x={start:.3f} m to x={goal:.3f} m.")
+        start_positions = self.positions.copy()
+        sample_x, sample_arm = start, start_positions
+        overlap = False
+        arrived = False
+        deadline = time.monotonic() + 120
+        begin = self.sim_seconds()
+
+        def advance():
+            nonlocal arrived, overlap, sample_x, sample_arm
+            x, y, yaw = self.station()
+            if abs(x - sample_x) >= 0.012:
+                if max(abs(a - b) for a, b in zip(self.positions, sample_arm)) > 0.012:
+                    overlap = True
+                sample_x, sample_arm = x, self.positions.copy()
+            if arrived or time.monotonic() < self.next_rc:
+                return
+            self.next_rc = time.monotonic() + 0.10
+            if time.monotonic() > deadline or self.sim_seconds() - begin > 32:
+                raise RuntimeError(f"Drive timed out at x={x:.3f} m.")
+            remaining = direction * (goal - x)
+            if remaining <= 0.014:
+                self.rc(3, 1500)
+                self.rc(1, 1500)
+                arrived = True
+                return
+            heading_error = yaw + direction * math.atan2(y, 0.45)
+            steer = min(95, max(-95, round(215 * direction * heading_error)))
+            self.rc(1, 1500 + int(steer))
+            pwm_delta = 105 if remaining > 0.18 else 62
+            self.rc(3, 1500 + direction * pwm_delta)
+
+        if deploy:
+            self.move("lower", on_update=advance)
+        while rclpy.ok() and not arrived:
+            rclpy.spin_once(self, timeout_sec=0.04)
+            advance()
+        settled = time.monotonic() + 0.7
+        while time.monotonic() < settled:
+            rclpy.spin_once(self, timeout_sec=0.03)
+        x, y, yaw = self.station()
+        if abs(x - goal) > 0.045 or abs(y) > 0.04 or abs(yaw) > 0.12:
+            raise RuntimeError(f"Docking tolerance exceeded: x={x:.3f}, y={y:.3f}, yaw={yaw:.3f}.")
+        if deploy and not overlap:
+            raise RuntimeError("Did not observe overlapping chassis and arm motion.")
+        detail = " Observed simultaneous base and arm motion." if deploy else ""
+        self.get_logger().info(f"Stopped at x={x:.3f}, y={y:.3f}, yaw={yaw:.3f}.{detail}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pane", default="inspection-sitl:0.0", help="tmux pane running MAVProxy.")
+    parser.add_argument("--return-to-start", action="store_true", help="Reverse to the start after inspection.")
+    opts = parser.parse_args(remove_ros_args(args=sys.argv)[1:])
+    rclpy.init()
+    arm = None
+    console = None
+    try:
+        console = MAVProxyConsole(opts.pane)
+        console.verify_console()
+        arm = InspectionPass(console)
+        arm.wait_ready()
+        console.arm()
+        # The heartbeat wait may outlast the odometry queue freshness window.
+        rclpy.spin_once(arm, timeout_sec=0.1)
+        arm.move("stowed")
+        x, _, _ = arm.station()
+        if x > -0.5:
+            arm.drive(-0.75)
+        arm.drive(0.0, deploy=True)
+        arm.move("upper")
+        arm.move("stowed")
+        if opts.return_to_start:
+            arm.drive(-0.75)
+        return 0
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        print(f"Inspection pass failed: {error}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        if console is not None:
+            try:
+                console.neutral()
+            except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                print(f"Could not send neutral RC: {error}", file=sys.stderr)
+        if arm is not None:
+            arm.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+"""ROS 2 FollowJointTrajectory server for the simulated inspection arm servos."""
+
+from bisect import bisect_right
+from math import inf, isfinite, pi
+from threading import Lock
+from time import monotonic, sleep
+
+import rclpy
+from control_msgs.action import FollowJointTrajectory
+from rclpy.action import ActionServer, CancelResponse, GoalResponse
+from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.duration import Duration
+from rclpy.executors import MultiThreadedExecutor
+from rclpy.node import Node
+from rclpy.time import Time
+from rclpy.qos import qos_profile_sensor_data
+from sensor_msgs.msg import JointState
+from std_msgs.msg import Float64
+from trajectory_msgs.msg import JointTrajectoryPoint
+
+from inspection_arm import ACTION, JOINTS
+
+
+Result = FollowJointTrajectory.Result
+
+
+class TrajectoryError(ValueError):
+    def __init__(self, message, code=Result.INVALID_GOAL):
+        super().__init__(message)
+        self.code = code
+
+
+def seconds(stamp):
+    return stamp.sec + stamp.nanosec * 1e-9
+
+
+def tolerances(entries, names, default):
+    result = dict.fromkeys(names, default)
+    seen = set()
+    for entry in entries:
+        if entry.name not in result or entry.name in seen:
+            raise TrajectoryError(f"Unknown or repeated tolerance joint {entry.name}.", Result.INVALID_JOINTS)
+        seen.add(entry.name)
+        if entry.velocity not in (0.0, -1.0) or entry.acceleration not in (0.0, -1.0):
+            raise TrajectoryError("Only position tolerances are supported.")
+        value = entry.position
+        if not isfinite(value) or (value < 0 and value != -1):
+            raise TrajectoryError("Position tolerance must be positive, 0 (default), or -1 (disabled).")
+        result[entry.name] = inf if value == -1 else (value or default)
+    return [result[name] for name in names]
+
+
+def prepare(goal):
+    trajectory = goal.trajectory
+    names = list(trajectory.joint_names)
+    if len(names) != len(JOINTS) or set(names) != set(JOINTS):
+        raise TrajectoryError("Provide each of j1 through j6 exactly once.", Result.INVALID_JOINTS)
+    if any(getattr(goal, attr, []) for attr in ("component_path_tolerance", "component_goal_tolerance")):
+        raise TrajectoryError("Component tolerances apply to multi-DOF joints, which this arm does not have.")
+    multi = getattr(goal, "multi_dof_trajectory", None)
+    if multi and (multi.points or multi.joint_names):
+        raise TrajectoryError("The arm accepts single-axis joint position waypoints.")
+    if not trajectory.points:
+        raise TrajectoryError("Provide at least one waypoint.")
+    times, points = [], []
+    for point in trajectory.points:
+        if point.velocities or point.accelerations or point.effort:
+            raise TrajectoryError("Only position waypoints are supported.")
+        if len(point.positions) != len(names):
+            raise TrajectoryError("Each waypoint must have six joint positions.")
+        for name, position in zip(names, point.positions):
+            limit = pi if name == "j1" else pi / 2
+            if not isfinite(position) or abs(position) > limit + 1e-8:
+                raise TrajectoryError(f"Position outside the modeled limits of {name}.")
+        t = seconds(point.time_from_start)
+        if t < 0 or (times and t <= times[-1]):
+            raise TrajectoryError("Waypoint times must start at or after zero and strictly increase.")
+        times.append(t)
+        points.append(list(point.positions))
+    grace = seconds(goal.goal_time_tolerance)
+    if grace < 0:
+        raise TrajectoryError("Goal time tolerance must be nonnegative.")
+    return (names, times, points, tolerances(goal.path_tolerance, names, inf),
+            tolerances(goal.goal_tolerance, names, 0.045), grace or 2.0)
+
+
+def interpolate(times, points, elapsed):
+    right = bisect_right(times, elapsed)
+    if right == 0:
+        return points[0]
+    if right >= len(times):
+        return points[-1]
+    left = right - 1
+    fraction = (elapsed - times[left]) / (times[right] - times[left])
+    return [a + fraction * (b - a) for a, b in zip(points[left], points[right])]
+
+
+class ArmController(Node):
+    def __init__(self):
+        super().__init__("arm_controller")
+        group = ReentrantCallbackGroup()
+        self.command = {
+            name: self.create_publisher(Float64, f"/inspection/arm/{name}/command", 1)
+            for name in JOINTS
+        }
+        self.sample = None
+        self.busy = False
+        self.lock = Lock()
+        self.create_subscription(JointState, "/joint_states", self.on_state,
+                                 qos_profile_sensor_data, callback_group=group)
+        self.server = ActionServer(
+            self, FollowJointTrajectory, ACTION, execute_callback=self.execute,
+            goal_callback=self.accept, cancel_callback=lambda _: CancelResponse.ACCEPT,
+            callback_group=group,
+        )
+
+    def on_state(self, msg):
+        measured = dict(zip(msg.name, msg.position))
+        if all(name in measured and isfinite(measured[name]) for name in JOINTS):
+            self.sample = (seconds(msg.header.stamp) or self.now(), monotonic(), measured)
+
+    def now(self):
+        return self.get_clock().now().nanoseconds * 1e-9
+
+    def accept(self, _request):
+        with self.lock:
+            if self.busy:
+                return GoalResponse.REJECT
+            self.busy = True
+        return GoalResponse.ACCEPT
+
+    def send(self, names, positions):
+        for name, value in zip(names, positions):
+            self.command[name].publish(Float64(data=value))
+
+    def stop(self):
+        snapshot = self.sample
+        if snapshot is not None:
+            self.send(JOINTS, [snapshot[2][name] for name in JOINTS])
+
+    def execute(self, handle):
+        try:
+            return self.track(handle)
+        except TrajectoryError as error:
+            handle.abort()
+            return Result(error_code=error.code, error_string=str(error))
+        except Exception as error:
+            self.stop()
+            handle.abort()
+            self.get_logger().error(str(error))
+            return Result(error_code=Result.INVALID_GOAL, error_string=str(error))
+        finally:
+            with self.lock:
+                self.busy = False
+
+    def track(self, handle):
+        goal = handle.request
+        names, times, points, path_tol, goal_tol, grace = prepare(goal)
+        start = seconds(goal.trajectory.header.stamp)
+        if start and start < self.now():
+            raise TrajectoryError("Trajectory start time is in the past.", Result.OLD_HEADER_TIMESTAMP)
+        snapshot = self.sample
+        if snapshot is None or monotonic() - snapshot[1] > 4:
+            raise TrajectoryError("Fresh joint feedback is required.")
+        if not all(p.get_subscription_count() for p in self.command.values()):
+            raise TrajectoryError("One or more Gazebo joint command bridges are unavailable.")
+        if not start:
+            start = self.now()
+        if times[0] > 0:
+            times.insert(0, 0.0)
+            points.insert(0, [snapshot[2][name] for name in names])
+
+        previous_time = self.now()
+        last_tick = monotonic()
+        reported_sample = None
+        while rclpy.ok():
+            if handle.is_cancel_requested:
+                self.stop()
+                handle.canceled()
+                return Result(error_string="Canceled; holding measured positions.")
+            now = self.now()
+            if now > previous_time:
+                last_tick = monotonic()
+            elif now < previous_time or monotonic() - last_tick > 8:
+                self.stop()
+                raise TrajectoryError("Simulation clock stopped or moved backward.")
+            previous_time = now
+            sample = self.sample
+            if monotonic() - sample[1] > 4:
+                self.stop()
+                raise TrajectoryError("Joint feedback stopped.")
+            elapsed = now - start
+            if elapsed >= 0:
+                target = interpolate(times, points, elapsed)
+                self.send(names, target)
+                # Compare feedback to the setpoint at its own simulation stamp.
+                sample_time = sample[0] - start
+                if sample[1] != reported_sample and sample_time >= 0:
+                    reported_sample = sample[1]
+                    desired = interpolate(times, points, sample_time)
+                    actual = [sample[2][name] for name in names]
+                    errors = [d - a for d, a in zip(desired, actual)]
+                    stamp = Duration(seconds=sample_time).to_msg()
+                    feedback = FollowJointTrajectory.Feedback(
+                        joint_names=names,
+                        desired=JointTrajectoryPoint(positions=desired, time_from_start=stamp),
+                        actual=JointTrajectoryPoint(positions=actual, time_from_start=stamp),
+                        error=JointTrajectoryPoint(positions=errors, time_from_start=stamp),
+                    )
+                    feedback.header.stamp = Time(seconds=sample[0]).to_msg()
+                    handle.publish_feedback(feedback)
+                    if sample_time < times[-1]:
+                        violations = [name for name, err, tol in zip(names, errors, path_tol) if abs(err) > tol]
+                        if violations:
+                            self.stop()
+                            raise TrajectoryError(f"Path position tolerance exceeded: {', '.join(violations)}.",
+                                                  Result.PATH_TOLERANCE_VIOLATED)
+                    elif all(abs(err) <= tol for err, tol in zip(errors, goal_tol)):
+                        handle.succeed()
+                        return Result(error_string=f"Maximum final joint error {max(map(abs, errors)):.4f} rad.")
+                if elapsed > times[-1] + grace:
+                    self.stop()
+                    raise TrajectoryError("Final positions did not reach goal tolerance before the deadline.",
+                                          Result.GOAL_TOLERANCE_VIOLATED)
+            sleep(0.02)
+        raise TrajectoryError("Arm controller shut down.")
+
+
+def main():
+    rclpy.init()
+    controller = ArmController()
+    executor = MultiThreadedExecutor(num_threads=3)
+    executor.add_node(controller)
+    try:
+        executor.spin()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        rclpy.try_shutdown()
+        executor.shutdown()
+        controller.destroy_node()
+
+
+if __name__ == "__main__":
+    main()
